@@ -1,6 +1,6 @@
 export const APP_NAME = 'Bookworm';
 export const APP_SLUG = 'bookworm';
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.0.1';
 
 export interface AppSettings {
   soundEnabled: boolean;

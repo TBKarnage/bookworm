@@ -10,11 +10,14 @@ import { createTrieFromWords, getDictionaryTrie } from '../trie';
 import {
   advanceBurningTiles,
   calculateWordScore,
+  checkBottomRowBurning,
   createInitialBoard,
   createTileId,
   findPlayableWords,
   hasAnyValidWord,
+  remapChainByTileIds,
   removeAndRefillBoard,
+  sanitizeBoard,
   scrambleBoard,
   type BoardGrid,
   type TileData,
@@ -201,5 +204,60 @@ describe('Gravity, Burning Tiles, Gem Blocking & Deadlock Detection', () => {
     expect(encoded.startsWith('BW1:')).toBe(true);
     const decoded = decodeSaveCode<typeof payload>(encoded);
     expect(decoded).toEqual(payload);
+  });
+
+  it('repairs duplicate tile IDs and fixes coordinates via sanitizeBoard', () => {
+    const board = makeBlankBoard('E');
+    // Simulate a legacy/corrupted saved board with duplicate IDs
+    board[0][0].id = 't_1';
+    board[0][3].id = 't_1';
+    board[2][1].id = 't_1';
+
+    const cleaned = sanitizeBoard(board);
+    expect(cleaned).not.toBeNull();
+    const ids = new Set(cleaned!.flat().map((t) => t.id));
+    expect(ids.size).toBe(52);
+  });
+
+  it('triggers Game Over (or relaxes safely) if a Burning tile falls onto the bottom row via gravity', () => {
+    const board = makeBlankBoard('A');
+    const col = 1;
+    const h = getColumnHeight(col); // 8
+    board[col][h - 1].tier = 'burning'; // Already on bottom row after clearing tile beneath it
+
+    const classicCheck = advanceBurningTiles(board, 'STORY', false);
+    expect(classicCheck.reachedBottom).toBe(true);
+
+    const actionCheck = checkBottomRowBurning(board, false);
+    expect(actionCheck.reachedBottom).toBe(true);
+
+    const relaxedCheck = checkBottomRowBurning(board, true);
+    expect(relaxedCheck.reachedBottom).toBe(false);
+    expect(relaxedCheck.board[col][h - 1].tier).toBe('standard');
+  });
+
+  it('remaps active selectedChain by tile IDs when a burning tile shifts a column downward', () => {
+    const board = makeBlankBoard('A');
+    board[0][0].letter = 'C';
+    board[0][1].letter = 'A';
+    board[0][1].tier = 'burning';
+    board[0][2].letter = 'X'; // will be burned by row 1!
+
+    // User had selected row 0 ('C') and row 1 ('A' burning)
+    const oldChain = [
+      { col: 0, row: 0 },
+      { col: 0, row: 1 },
+    ];
+    const burnRes = advanceBurningTiles(board, 'STORY', false);
+    const remapped = remapChainByTileIds(board, burnRes.board, oldChain);
+
+    // Both tiles shifted down by 1 row and keep their exact original letters ('C', 'A')!
+    expect(remapped).toEqual([
+      { col: 0, row: 1 },
+      { col: 0, row: 2 },
+    ]);
+    expect(burnRes.board[remapped[0].col][remapped[0].row].letter).toBe('C');
+    expect(burnRes.board[remapped[1].col][remapped[1].row].letter).toBe('A');
+    expect(burnRes.board[remapped[1].col][remapped[1].row].tier).toBe('burning');
   });
 });

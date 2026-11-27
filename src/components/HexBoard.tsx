@@ -54,6 +54,13 @@ export const HexBoard: React.FC<HexBoardProps> = ({
     dragStateRef.current.liveChain = selectedChain;
   }, [selectedChain]);
 
+  // If the board shifts underneath (e.g., Action Mode burn tick), abort any stale drag gesture
+  useEffect(() => {
+    dragStateRef.current.pointerId = null;
+    dragStateRef.current.startCoord = null;
+    dragStateRef.current.didDragToOtherTile = false;
+  }, [board]);
+
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -331,7 +338,7 @@ export const HexBoard: React.FC<HexBoardProps> = ({
           isTail ? 'is-tail' : '',
           isHint ? 'is-hint' : '',
           isDangerWarning ? 'is-danger-bottom' : '',
-          tile.dropDistance > 0 ? 'tile-drop-anim' : '',
+          tile.isNew ? 'tile-drop-anim' : '',
         ]
           .filter(Boolean)
           .join(' ')}
@@ -394,6 +401,8 @@ export const HexBoard: React.FC<HexBoardProps> = ({
     );
   };
 
+  const allTiles = board.flat();
+
   return (
     <div ref={stageRef} className="board-stage" id="bookworm-board-stage">
       <div
@@ -418,8 +427,8 @@ export const HexBoard: React.FC<HexBoardProps> = ({
           />
         ))}
 
-        {/* Tiles */}
-        {board.map((colTiles) => colTiles.map((tile) => renderTile(tile)))}
+        {/* Tiles (flattened for deterministic React key reconciliation) */}
+        {allTiles.map((tile) => renderTile(tile))}
 
         {/* Connector lines above tiles (pointer-events: none) */}
         <svg

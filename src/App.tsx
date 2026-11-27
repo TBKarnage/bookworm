@@ -24,6 +24,7 @@ import {
   calculateWordScore,
   chainDisplayWord,
   chainToWord,
+  checkBottomRowBurning,
   checkThemedTomeDiscoveries,
   createInitialBoard,
   getLevelScoreThreshold,
@@ -31,7 +32,9 @@ import {
   isValidChainPath,
   pickBestHint,
   pickBonusWord,
+  remapChainByTileIds,
   removeAndRefillBoard,
+  sanitizeBoard,
   scrambleBoard,
   shouldSpawnBurningOnTurn,
   spawnBurningTilesAtTop,
@@ -89,9 +92,10 @@ export const App: React.FC = () => {
     if (
       initialBundle.activeRun &&
       !initialBundle.activeRun.isGameOver &&
-      initialBundle.activeRun.board?.length === 7
+      initialBundle.activeRun.board
     ) {
-      return initialBundle.activeRun.board;
+      const cleaned = sanitizeBoard(initialBundle.activeRun.board);
+      if (cleaned) return cleaned;
     }
     return createInitialBoard(initialBundle.activeRun?.bonusWord || 'STORY', trie);
   });
@@ -272,36 +276,61 @@ export const App: React.FC = () => {
     [mode, trie],
   );
 
+  // Keep fresh refs for Action Mode timer so we never nest setBoard inside setActionSecondsLeft
+  const boardRef = useRef(board);
+  const selectedChainRef = useRef(selectedChain);
+  useEffect(() => {
+    boardRef.current = board;
+  }, [board]);
+  useEffect(() => {
+    selectedChainRef.current = selectedChain;
+  }, [selectedChain]);
+
   // Action Mode Real-Time Tick
   useEffect(() => {
     if (mode !== 'action' || isGameOver || openModal !== null) return undefined;
 
     const interval = window.setInterval(() => {
-      setActionSecondsLeft((prevSec) => {
-        if (prevSec > 1) return prevSec - 1;
-
-        // Timer reached 0: advance existing burning tiles & spawn 1 burning tile at top!
-        setBoard((currBoard) => {
-          const burnStep = advanceBurningTiles(currBoard, bonusWord, settings.relaxedMode);
-          if (burnStep.reachedBottom && !settings.relaxedMode) {
-            soundEngine.playGameOver();
-            setIsGameOver(true);
-            setSelectedChain([]);
-            setLexMessage('Oh no! A burning tile singed the bottom shelf!');
-            return burnStep.board;
-          }
-          const withTopFire = spawnBurningTilesAtTop(burnStep.board, 1);
-          soundEngine.playBurnWarning();
-          setLexMessage('Sizzle! Action heat spawned a Burning tile!');
-          return withTopFire;
-        });
-
-        return getActionIntervalSeconds(level);
-      });
+      setActionSecondsLeft((prevSec) => Math.max(0, prevSec - 1));
     }, 1000);
 
     return () => window.clearInterval(interval);
-  }, [mode, isGameOver, openModal, bonusWord, settings.relaxedMode, level]);
+  }, [mode, isGameOver, openModal]);
+
+  useEffect(() => {
+    if (mode !== 'action' || isGameOver || openModal !== null || actionSecondsLeft > 0) {
+      return;
+    }
+
+    const currBoard = boardRef.current;
+    const burnStep = advanceBurningTiles(currBoard, bonusWord, settings.relaxedMode);
+
+    if (burnStep.reachedBottom && !settings.relaxedMode) {
+      soundEngine.playGameOver();
+      setBoard(burnStep.board);
+      setIsGameOver(true);
+      setSelectedChain([]);
+      setHintChain([]);
+      setLexMessage('Oh no! A burning tile singed the bottom shelf!');
+      return;
+    }
+
+    let nextBoard = spawnBurningTilesAtTop(burnStep.board, 1);
+    if (!hasAnyValidWord(nextBoard, trie)) {
+      nextBoard = scrambleBoard(nextBoard, bonusWord, false, level, trie);
+      setSelectedChain([]);
+    } else {
+      // Keep the player's active selection synced to the exact same tile IDs after any column shifts!
+      const remapped = remapChainByTileIds(currBoard, nextBoard, selectedChainRef.current);
+      setSelectedChain(remapped);
+    }
+
+    setBoard(nextBoard);
+    setHintChain([]);
+    soundEngine.playBurnWarning();
+    setLexMessage('Sizzle! Action heat spawned a Burning tile!');
+    setActionSecondsLeft(getActionIntervalSeconds(level));
+  }, [actionSecondsLeft, mode, isGameOver, openModal, bonusWord, settings.relaxedMode, level, trie]);
 
   const handleSubmitChain = useCallback(
     (chainOverride?: GridCoord[], fromSwipe = false) => {
@@ -380,8 +409,13 @@ export const App: React.FC = () => {
           }
         }
       } else {
-        // In Action mode, submitting a 5+ letter word adds +3s breathing room!
-        if (breakdown.letterLength >= 5) {
+        // In Action mode, check if gravity dropped a burning tile onto the bottom row
+        const bottomCheck = checkBottomRowBurning(nextBoard, settings.relaxedMode);
+        nextBoard = bottomCheck.board;
+        if (bottomCheck.reachedBottom && !settings.relaxedMode) {
+          triggeredGameOver = true;
+        } else if (breakdown.letterLength >= 5) {
+          // Submitting a 5+ letter word adds +3s breathing room!
           setActionSecondsLeft((s) => Math.min(getActionIntervalSeconds(newLevel) + 3, s + 3));
         }
       }

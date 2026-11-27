@@ -19,6 +19,7 @@ export interface TileData {
   col: number;
   row: number;
   dropDistance: number; // Number of rows fallen in most recent refill/burn for smooth CSS animation
+  isNew?: boolean; // True only for freshly spawned tiles entering from the top
 }
 
 export type BoardGrid = TileData[][]; // 7 columns, col lengths 7,8,7,8,7,8,7
@@ -68,9 +69,10 @@ const CONSONANT_WEIGHTS: Array<[string, number]> = [
 
 const VOWEL_SET = new Set(['A', 'E', 'I', 'O', 'U']);
 
+const SESSION_TILE_PREFIX = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 let nextTileSeq = 1;
 export function createTileId(): string {
-  const id = `t_${nextTileSeq}`;
+  const id = `t_${SESSION_TILE_PREFIX}_${nextTileSeq}`;
   nextTileSeq += 1;
   return id;
 }
@@ -458,6 +460,7 @@ export function createInitialBoard(
           col,
           row,
           dropDistance: height - row,
+          isNew: true,
         });
       }
       board.push(colTiles);
@@ -490,6 +493,7 @@ function createRawFallbackBoard(rng: () => number): BoardGrid {
         col,
         row,
         dropDistance: 1,
+        isNew: true,
       });
     }
     board.push(colTiles);
@@ -497,8 +501,87 @@ function createRawFallbackBoard(rng: () => number): BoardGrid {
   return board;
 }
 
-export function cloneBoard(board: BoardGrid): BoardGrid {
-  return board.map((col) => col.map((tile) => ({ ...tile, dropDistance: 0 })));
+export function cloneBoard(board: BoardGrid, preserveAnimFlags = false): BoardGrid {
+  return board.map((col, colIdx) =>
+    col.map((tile, rowIdx) => ({
+      ...tile,
+      col: colIdx,
+      row: rowIdx,
+      dropDistance: preserveAnimFlags ? tile.dropDistance : 0,
+      isNew: preserveAnimFlags ? tile.isNew : false,
+    })),
+  );
+}
+
+/**
+ * Guarantees every tile on a loaded/restored board has accurate col/row indices
+ * and a strictly unique `id`, repairing any stale or duplicate IDs from saved storage.
+ */
+export function sanitizeBoard(board: BoardGrid): BoardGrid | null {
+  if (!Array.isArray(board) || board.length !== BOARD_COLS) return null;
+  const seenIds = new Set<string>();
+  const clean: BoardGrid = [];
+
+  for (let col = 0; col < BOARD_COLS; col += 1) {
+    const expectedH = getColumnHeight(col);
+    const colArr = board[col];
+    if (!Array.isArray(colArr) || colArr.length !== expectedH) return null;
+
+    const cleanCol: TileData[] = [];
+    for (let row = 0; row < expectedH; row += 1) {
+      const t = colArr[row];
+      if (!t || typeof t.letter !== 'string') return null;
+      let id = typeof t.id === 'string' && t.id.length > 0 ? t.id : createTileId();
+      if (seenIds.has(id)) {
+        id = createTileId();
+      }
+      seenIds.add(id);
+      cleanCol.push({
+        ...t,
+        id,
+        col,
+        row,
+        dropDistance: 0,
+        isNew: false,
+      });
+    }
+    clean.push(cleanCol);
+  }
+  return clean;
+}
+
+/**
+ * Remaps an active tile selection chain onto a new board state by tracking each tile's unique `id`.
+ * If any tile in the chain was burned/removed or adjacency broke, truncates cleanly before that point
+ * so a player's selection never silently morphs into different letters underneath.
+ */
+export function remapChainByTileIds(
+  oldBoard: BoardGrid,
+  newBoard: BoardGrid,
+  oldChain: GridCoord[],
+): GridCoord[] {
+  if (oldChain.length === 0) return [];
+  const idToCoord = new Map<string, GridCoord>();
+  for (let col = 0; col < BOARD_COLS; col += 1) {
+    const colArr = newBoard[col];
+    if (!colArr) continue;
+    for (let row = 0; row < colArr.length; row += 1) {
+      idToCoord.set(colArr[row].id, { col, row });
+    }
+  }
+
+  const nextChain: GridCoord[] = [];
+  for (const oldCoord of oldChain) {
+    const oldTile = oldBoard[oldCoord.col]?.[oldCoord.row];
+    if (!oldTile) break;
+    const mapped = idToCoord.get(oldTile.id);
+    if (!mapped) break;
+    if (nextChain.length > 0 && !areAdjacent(nextChain[nextChain.length - 1], mapped)) {
+      break;
+    }
+    nextChain.push(mapped);
+  }
+  return nextChain;
 }
 
 /**
@@ -517,8 +600,9 @@ export function removeAndRefillBoard(
   const existingLetters: string[] = [];
 
   for (let col = 0; col < BOARD_COLS; col += 1) {
-    for (const t of board[col]) {
-      if (!removeSet.has(coordKey(t))) {
+    for (let row = 0; row < board[col].length; row += 1) {
+      const t = board[col][row];
+      if (!removeSet.has(coordKey({ col, row }))) {
         existingLetters.push(t.letter);
       }
     }
@@ -550,6 +634,7 @@ export function removeAndRefillBoard(
         col,
         row: r,
         dropDistance: missingCount,
+        isNew: true,
       });
       newlySpawnedSlots.push({ col, row: r });
     }
@@ -562,6 +647,7 @@ export function removeAndRefillBoard(
         col,
         row: newRow,
         dropDistance: Math.max(0, newRow - oldRow),
+        isNew: false,
       });
     }
 
@@ -600,6 +686,36 @@ export interface BurnStepResult {
 }
 
 /**
+ * Checks if any Burning tile is already resting on the bottom row (e.g. after gravity drop).
+ * In Relaxed Mode, cools it safely to standard; otherwise signals Game Over.
+ */
+export function checkBottomRowBurning(board: BoardGrid, relaxedMode = false): BurnStepResult {
+  const next = cloneBoard(board, true);
+  let reachedBottom = false;
+  let relaxedExtinguished = 0;
+
+  for (let col = 0; col < BOARD_COLS; col += 1) {
+    const height = getColumnHeight(col);
+    const bottomTile = next[col][height - 1];
+    if (bottomTile.tier === 'burning') {
+      if (relaxedMode) {
+        bottomTile.tier = 'standard';
+        relaxedExtinguished += 1;
+      } else {
+        reachedBottom = true;
+      }
+    }
+  }
+
+  return {
+    board: next,
+    burnedCount: 0,
+    reachedBottom,
+    relaxedExtinguished,
+  };
+}
+
+/**
  * Advances all existing Burning (Red) tiles downward by 1 row if the tile directly beneath
  * is a Standard tile. Gem tiles (Green, Gold, Sapphire, Diamond) and other Burning tiles
  * block Burning tiles from dropping past them!
@@ -611,7 +727,7 @@ export function advanceBurningTiles(
   relaxedMode = false,
   rng: () => number = Math.random,
 ): BurnStepResult {
-  const next = cloneBoard(board);
+  const next = cloneBoard(board, true);
   let burnedCount = 0;
   let reachedBottom = false;
   let relaxedExtinguished = 0;
@@ -624,16 +740,26 @@ export function advanceBurningTiles(
   for (let col = 0; col < BOARD_COLS; col += 1) {
     const height = getColumnHeight(col);
 
-    // If a burning tile was already on the bottom row in relaxedMode, cool it down
-    if (relaxedMode && next[col][height - 1].tier === 'burning') {
-      next[col][height - 1].tier = 'standard';
-      relaxedExtinguished += 1;
+    // Track which burning tiles have already moved during this burn step
+    const movedBurnIds = new Set<string>();
+
+    // First check if a burning tile is ALREADY on the bottom row (e.g. gravity drop)
+    if (next[col][height - 1].tier === 'burning') {
+      if (relaxedMode) {
+        next[col][height - 1] = {
+          ...next[col][height - 1],
+          tier: 'standard',
+        };
+        relaxedExtinguished += 1;
+      } else {
+        reachedBottom = true;
+      }
     }
 
     // Process bottom-to-top so each burning tile advances at most 1 row per step
     for (let row = height - 2; row >= 0; row -= 1) {
       const curr = next[col][row];
-      if (curr.tier !== 'burning' || curr.dropDistance > 0) continue;
+      if (curr.tier !== 'burning' || movedBurnIds.has(curr.id)) continue;
 
       const below = next[col][row + 1];
       // Blocked by Gem tiles or another Burning tile!
@@ -643,21 +769,29 @@ export function advanceBurningTiles(
 
       // Burn through the standard tile directly beneath!
       burnedCount += 1;
+      movedBurnIds.add(curr.id);
 
       // Shift everything above `row` down by 1, and place `curr` at `row + 1`
       const burnedIntoRow = row + 1;
       next[col][burnedIntoRow] = {
         ...curr,
+        col,
         row: burnedIntoRow,
-        dropDistance: 1,
+        dropDistance: curr.dropDistance + 1,
+        isNew: false,
       };
 
       for (let r = row; r >= 1; r -= 1) {
         const above = next[col][r - 1];
+        if (above.tier === 'burning') {
+          movedBurnIds.add(above.id);
+        }
         next[col][r] = {
           ...above,
+          col,
           row: r,
-          dropDistance: 1,
+          dropDistance: above.dropDistance + 1,
+          isNew: false,
         };
       }
 
@@ -670,11 +804,15 @@ export function advanceBurningTiles(
         col,
         row: 0,
         dropDistance: 1,
+        isNew: true,
       };
 
       if (burnedIntoRow === height - 1) {
         if (relaxedMode) {
-          next[col][burnedIntoRow].tier = 'standard';
+          next[col][burnedIntoRow] = {
+            ...next[col][burnedIntoRow],
+            tier: 'standard',
+          };
           relaxedExtinguished += 1;
         } else {
           reachedBottom = true;
@@ -699,7 +837,7 @@ export function spawnBurningTilesAtTop(
   count: number,
   rng: () => number = Math.random,
 ): BoardGrid {
-  const next = cloneBoard(board);
+  const next = cloneBoard(board, true);
   const candidateCols: number[] = [];
   for (let col = 0; col < BOARD_COLS; col += 1) {
     if (next[col][0].tier === 'standard') {
@@ -776,7 +914,10 @@ export function scrambleBoard(
           ...candidate[col][row],
           id: createTileId(),
           letter,
+          col,
+          row,
           dropDistance: 1,
+          isNew: true,
         };
       }
     }
